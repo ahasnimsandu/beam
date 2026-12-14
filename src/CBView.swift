@@ -8,6 +8,7 @@ final class CBTransfer: NSObject {
     private(set) var frames: [[Int]] = []
     private(set) var frameCount = 0
     private(set) var capturedName = ""
+    private(set) var sessionID: UInt16 = 0
 
     func prepare(url: URL, compress: Bool) throws {
         let raw = try Data(contentsOf: url)
@@ -31,13 +32,22 @@ final class CBTransfer: NSObject {
             frames.append(CB.assembleFrame(seq: i, total: total, chunk: stream.subdata(in: s..<e)))
         }
         frameCount = total
+        sessionID = UInt16.random(in: 1..<0xFFFF)
     }
 }
 
-/// Handshake link: the receiver sets this when it reads a READY control frame.
+/// Two-way light link between the sender panel and the receiver panel.
+/// The receiver flashes ACK/DONE patterns; the sender reads them and
+/// re-sends only the frames the receiver missed (selective repeat).
 final class CBLink {
     static let shared = CBLink()
+    /// READY seen: start the file stream.
     var onReady: (() -> Void)?
+    /// ACK seen: payload is [4][session u16][total u16][bitmap bytes...] where
+    /// a set bit means the receiver is STILL MISSING that frame.
+    var onAck: ((Data) -> Void)?
+    /// DONE seen: receiver has every frame; stop sending.
+    var onDone: (() -> Void)?
 }
 
 // MARK: - Send panel
@@ -58,10 +68,19 @@ final class CBSendPanel: NSView {
     private var phaseTime = Date()
     private var helloTimer: Timer?
     private var controlStartedAt = Date()
-
+    private var missing: Set<Int> = []
+    private var ackBitmaps: [[Int]] = []
+    private var phase2Timer: Timer?
+    private var sendScanner: MacQRScanner!
+    private var sendPixelOutput: AVCaptureVideoDataOutput?
+    private var phase2LastAck = Date.distantPast
+    private var phase2SeenAny = false
     enum Phase { case waiting, locked, sending }
 
-    override init(frame: NSRect) { super.init(frame: frame); build(); CBLink.shared.onReady = { [weak self] in self?.onReadySeen() } }
+    override init(frame: NSRect) { super.init(frame: frame); build()
+        CBLink.shared.onReady = { [weak self] in self?.onReadySeen() }
+        CBLink.shared.onAck = { [weak self] d in self?.onAckSeen(d) }
+        CBLink.shared.onDone = { [weak self] in self?.onDoneSeen() } }
     required init?(coder: NSCoder) { fatalError() }
 
     private func build() {
@@ -104,7 +123,10 @@ final class CBSendPanel: NSView {
         stopBtn.target = self; stopBtn.action = #selector(stop)
         stopBtn.bezelStyle = .rounded
 
-        let right = NSStackView(views: [makeLabel("Sending", size: 16, weight: .semibold, serif: true), info, frameLabel, stopBtn])
+        let infoHint = makeLabel("Two-way link: the camera under this window reads the other screen.\nKeep both screens facing each other.", size: 11, color: BeamTheme.inkFaint)
+        infoHint.maximumNumberOfLines = 3
+
+        let right = NSStackView(views: [makeLabel("Sending", size: 16, weight: .semibold, serif: true), info, frameLabel, infoHint, stopBtn])
         right.orientation = .vertical; right.alignment = .leading; right.spacing = 8
         right.translatesAutoresizingMaskIntoConstraints = false
         right.isHidden = true
@@ -169,16 +191,40 @@ final class CBSendPanel: NSView {
     }
 
     // Phase 1: show the HELLO attention pattern until the receiver answers READY.
+    // Phase 1: show the HELLO pattern until the receiver answers READY.
+    // The sender camera keeps watching the other screen, so READY/ACK/DONE
+    // can all be read back. If no answer arrives in 4 s, start anyway.
     private func startHelloLoop() {
         timer?.invalidate(); timer = nil
-        patternView.show(levels: CB.controlFrame(1))
+        phase2LastAck = .distantPast; phase2SeenAny = false
+        patternView.show(levels: CB.controlFrame(payload: Data([1, UInt8((CBTransfer.shared.sessionID >> 8) & 0xFF), UInt8(CBTransfer.shared.sessionID & 0xFF)])))
+        startSenderCamera()
         helloTimer?.invalidate()
         frameLabel.stringValue = "Shown: ATTENTION pattern — now point the receiver camera here."
-        // Fallback: if the receiver cannot flash READY back (different camera angles),
-        // start the file after a short pause so the transfer still begins.
         helloTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: false) { [weak self] _ in
             self?.onReadySeen()
         }
+    }
+
+    private func startSenderCamera() {
+        if sendScanner == nil {
+            sendScanner = MacQRScanner()
+            sendScanner.onCode = { (_: String) in }
+        }
+        sendScanner.start()
+        guard sendPixelOutput == nil else { return }
+        let out = AVCaptureVideoDataOutput()
+        out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        out.alwaysDiscardsLateVideoFrames = true
+        out.setSampleBufferDelegate(self, queue: DispatchQueue.global(qos: .userInteractive))
+        if sendScanner.session.canAddOutput(out) { sendScanner.session.addOutput(out) }
+        sendPixelOutput = out
+    }
+
+    private func stopSenderCamera() {
+        sendScanner?.stop()
+        if let out = sendPixelOutput { sendScanner?.session.removeOutput(out) }
+        sendPixelOutput = nil
     }
 
     // Phase 2: the receiver saw us and flashed READY. Start the file now.
@@ -188,14 +234,97 @@ final class CBSendPanel: NSView {
         phaseTime = Date()
         helloTimer?.invalidate(); helloTimer = nil
         controlStartedAt = Date()
+        missing = Set(0..<CBTransfer.shared.frameCount)
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 25.0, repeats: true) { [weak self] _ in
             guard let self else { return }
-            self.idx = (self.idx + 1) % max(1, CBTransfer.shared.frames.count)
-            self.render()
+            self.advanceFrame()
         }
         render()
         frameLabel.stringValue = "Locked! Sending — hold still, do not move."
+    }
+
+    // Selective-repeat cursor: cycle every frame once, then again over the
+    // frames the receiver says it still needs (from its ACK bitmaps).
+    private func advanceFrame() {
+        let total = CBTransfer.shared.frameCount
+        guard total > 0 else { return }
+        if idx <= total {
+            idx += 1
+            if idx <= total { render(); return }
+        }
+        // First pass done above (idx == total+1). Re-send only missing frames.
+        if missing.isEmpty && phase2SeenAny { renderDone(); return }
+        if phase2SeenAny {
+            let first = missing.sorted().first
+            if let f = first {
+                idx = f
+                render()
+                frameLabel.stringValue = "Re-sending missing frame \(f + 1) of \(total) — hold still, do not move."
+                return
+            }
+        }
+        // No ACK info yet: wait quietly, then loop once more.
+        idx = 0
+        render()
+    }
+
+    private func renderDone() {
+        patternView.show(levels: CB.controlFrame(3))
+        frameLabel.stringValue = "Receiver has every frame. Transfer complete."
+        timer?.invalidate(); timer = nil
+        phase = .sending
+    }
+
+    // ACK parse state: chunk i of the bitmap arrives across several patterns.
+    private var ackChunks: [Int: Data] = [:]
+    private var ackChunkCount = 0
+    private var ackSessionSeen: UInt16 = 0
+    private var ackTotalSeen = 0
+
+    // Receiver answered with an ACK chunk. Each pattern carries one chunk:
+    // [0]=4, [1...2]=session, [3...4]=total, [5]=chunk index, [6]=chunk count,
+    // [7...]=bitmap slice for that chunk. A set bit means: receiver still needs it.
+    private func onAckSeen(_ data: Data) {
+        let b = [UInt8](data)
+        guard b.count >= 7, b[0] == 4 else { return }
+        let sess = (UInt16(b[1]) << 8) | UInt16(b[2])
+        guard sess == CBTransfer.shared.sessionID else { return }
+        let total = Int(b[3]) << 8 | Int(b[4])
+        guard total == CBTransfer.shared.frameCount else { return }
+        let idx = Int(b[5]), cnt = Int(b[6])
+        guard cnt > 0, idx >= 0, idx < cnt else { return }
+        if ackSessionSeen != sess || ackTotalSeen != total {
+            ackChunks = [:]; ackSessionSeen = sess; ackTotalSeen = total
+        }
+        ackChunkCount = cnt
+        ackChunks[idx] = Data(b.dropFirst(7))
+        phase2LastAck = Date()
+        phase2SeenAny = true
+        reassembleAck(total: total)
+    }
+
+    private func reassembleAck(total: Int) {
+        guard ackChunks.count == ackChunkCount, ackChunkCount > 0 else { return }
+        var bits: [UInt8] = []
+        for i in 0..<ackChunkCount {
+            guard let d = ackChunks[i] else { return }
+            bits.append(contentsOf: d)
+        }
+        var m = Set<Int>()
+        for i in 0..<total {
+            let byte = i / 8 < bits.count ? bits[i / 8] : 0
+            if (byte >> (7 - (i % 8))) & 1 == 1 { m.insert(i) }
+        }
+        missing = m
+        frameLabel.stringValue = "Receiver still needs \(m.count) frames. Re-sending only those — hold still."
+    }
+
+    private func onDoneSeen() {
+        timer?.invalidate(); timer = nil
+        patternView.show(levels: CB.controlFrame(3))
+        frameLabel.stringValue = "Receiver confirmed: complete."
+        phase = .sending
     }
 
     private func start() {
@@ -214,7 +343,7 @@ final class CBSendPanel: NSView {
 
     private func render() {
         let q = CBTransfer.shared.frames
-        guard !q.isEmpty else { return }
+        guard !q.isEmpty, idx >= 0, idx < q.count else { return }
         patternView.show(levels: q[idx])
         if phase == .locked {
             frameLabel.stringValue = "Sending frame \(idx + 1) of \(q.count) — hold still, do not move."
@@ -224,9 +353,37 @@ final class CBSendPanel: NSView {
     @objc private func stop() {
         timer?.invalidate(); timer = nil
         helloTimer?.invalidate(); helloTimer = nil
+        phase2Timer?.invalidate(); phase2Timer = nil
+        stopSenderCamera()
         phase = .waiting
         CBLink.shared.onReady = nil
+        CBLink.shared.onAck = nil
+        CBLink.shared.onDone = nil
         showPicker()
+    }
+}
+
+extension CBSendPanel: AVCaptureVideoDataOutputSampleBufferDelegate {
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        let rowBytes = CVPixelBufferGetBytesPerRow(pb)
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+        let stride = rowBytes
+        let ptr = UnsafeRawBufferPointer(start: base, count: stride * h)
+        if let parsed = CBDecoder.decodeBGRA(data: ptr, w: w, h: h, stride: stride) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if parsed.seq == 0xFFFF, parsed.total == 0xFFFF, !parsed.chunk.isEmpty {
+                    let t = parsed.chunk[parsed.chunk.startIndex]
+                    if t == 2 { CBLink.shared.onReady?() }
+                    else if t == 4 { self.onAckSeen(parsed.chunk) }
+                    else if t == 3 { self.onDoneSeen() }
+                }
+            }
+        }
     }
 }
 
@@ -239,6 +396,8 @@ final class CBReceivePanel: NSView {
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var running = false
     private var lockTimer: Timer?
+    private var ackTimer: Timer?
+    private var ackFlip = false
     private var lockedAt = Date()
     private var phase: RPhase = .idle
     private let readyView = CBPatternView()
@@ -355,6 +514,7 @@ final class CBReceivePanel: NSView {
         scanner.stop()
         running = false
         lockTimer?.invalidate(); lockTimer = nil
+        stopAckLoop()
         phase = .idle
         hidePattern()
         startBtn.title = "Start Camera"
@@ -365,7 +525,55 @@ final class CBReceivePanel: NSView {
         readyView.show(levels: CB.controlFrame(type))
         readyView.isHidden = false
     }
+    private func showPatternBytes(_ payload: Data) {
+        readyView.show(levels: CB.controlFrame(payload: payload))
+        readyView.isHidden = false
+    }
     private func hidePattern() { readyView.isHidden = true }
+
+    // ACK pattern payloads. Each pattern carries one chunk:
+    // [0]=4, [1...2]=session, [3...4]=total, [5]=chunk index, [6]=chunk count, [7...]=bitmap slice.
+    private func ackPayloads() -> [Data] {
+        guard assembler.totalFrames > 0 else { return [] }
+        let total = assembler.totalFrames
+        let bitmapLen = (total + 7) / 8
+        var bits = [UInt8](repeating: 0, count: bitmapLen)
+        for i in 0..<total where !assembler.has(i) { bits[i / 8] |= (1 << (7 - (i % 8))) }
+        let sliceSize = CB.payloadMax - 7
+        let count = (bitmapLen + sliceSize - 1) / sliceSize
+        var out: [Data] = []
+        for c in 0..<count {
+            var p = Data([4])
+            p.append(UInt8((assembler.sessionID >> 8) & 0xFF)); p.append(UInt8(assembler.sessionID & 0xFF))
+            p.append(UInt8((total >> 8) & 0xFF)); p.append(UInt8(total & 0xFF))
+            p.append(UInt8(c)); p.append(UInt8(count))
+            let start = c * sliceSize
+            let end = min(start + sliceSize, bitmapLen)
+            p.append(contentsOf: bits[start..<end])
+            out.append(p)
+        }
+        return out
+    }
+
+    private func startAckLoop() {
+        ackTimer?.invalidate()
+        let payloads = ackPayloads()
+        guard !payloads.isEmpty else { return }
+        var flip = false
+        ackTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let list = self.ackPayloads()
+            guard !list.isEmpty else { return }
+            let p = list[flip ? 1 % list.count : 0]
+            self.showPatternBytes(p)
+            flip.toggle()
+        }
+        ackFlip = flip
+    }
+
+    private func stopAckLoop() {
+        ackTimer?.invalidate(); ackTimer = nil
+    }
 
     @objc private func reset() { assembler.reset(); refresh() }
 
@@ -430,20 +638,38 @@ extension CBReceivePanel: AVCaptureVideoDataOutputSampleBufferDelegate {
         if let parsed = CBDecoder.decodeBGRA(data: ptr, w: w, h: h, stride: stride) {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if parsed.seq == 0xFFFF, parsed.total == 0xFFFF, parsed.chunk.count == 1 {
+                if parsed.seq == 0xFFFF, parsed.total == 0xFFFF, parsed.chunk.count >= 1 {
                     let t = parsed.chunk[parsed.chunk.startIndex]
                     if t == 1, self.phase == .scanning {
+                        // HELLO: sender is ready. Learn its sessions id if present.
+                        if parsed.chunk.count >= 3 {
+                            let b = [UInt8](parsed.chunk)
+                            self.assembler.setSession((UInt16(b[1]) << 8) | UInt16(b[2]))
+                        }
                         CBLink.shared.onReady?()
                         if self.assembler.receivedCount == 0 {
                             self.phase = .flashingReady
                             self.lockTimer?.invalidate()
                             self.showPattern(2)
+                            self.startAckLoop()
                         }
                     } else if t == 3 {
+                        self.stopAckLoop()
                         self.hidePattern()
                     }
                 } else {
                     self.assembler.ingest(parsed)
+                    if self.phase == .scanning, self.assembler.totalFrames > 0 {
+                        self.phase = .flashingReady
+                        self.lockTimer?.invalidate()
+                        self.showPattern(2)
+                        self.startAckLoop()
+                    }
+                    if self.assembler.done {
+                        self.stopAckLoop()
+                        self.showPattern(3)
+                        CBLink.shared.onDone?()
+                    }
                 }
             }
         }
@@ -464,12 +690,17 @@ final class CBAssembler {
     private(set) var lastNewFrameAt = Date.distantPast
     private(set) var lastFrameAt = Date.distantPast
 
+    private(set) var sessionID: UInt16 = 0
     private var chunks: [Int: Data] = [:]
+
+    func setSession(_ s: UInt16) { sessionID = s }
 
     func reset() {
         meta = nil; totalFrames = 0; receivedCount = 0; done = false; savedURL = nil; errorText = nil; chunks = [:]
         lastNewFrameAt = .distantPast; lastFrameAt = .distantPast
     }
+
+    func has(_ i: Int) -> Bool { chunks[i] != nil }
 
     func ingest(_ p: (seq: Int, total: Int, chunk: Data)) {
         guard !done else { return }

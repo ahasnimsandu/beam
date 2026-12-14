@@ -104,7 +104,7 @@ public class CB {
 
     public static class Parsed {
         public int seq, total; public byte[] chunk;
-        /** 0 = data frame, 1 = HELLO, 2 = READY, 3 = DONE. */
+        /** 0 = data frame, 1 = HELLO, 2 = READY, 3 = DONE, 4 = ACK (missing-frame list). */
         public int control = 0;
     }
 
@@ -132,8 +132,8 @@ public class CB {
         p.total = ((flat[4] & 0xFF) << 8) | (flat[5] & 0xFF);
         int len = ((flat[6] & 0xFF) << 8) | (flat[7] & 0xFF);
         if (len < 0 || len > PAYLOAD_MAX || p.total <= 0) return null;
-        // Control frame: seq and total both 0xFFFF, len 1, payload is the type.
-        boolean isControl = (p.seq == 0xFFFF && p.total == 0xFFFF && len == 1);
+        // Control frame: seq and total both 0xFFFF, payload byte 0 is the type.
+        boolean isControl = (p.seq == 0xFFFF && p.total == 0xFFFF && len >= 1);
         int crcOff = 8 + len;
         int want = ((flat[crcOff] & 0xFF) << 24) | ((flat[crcOff + 1] & 0xFF) << 16)
                  | ((flat[crcOff + 2] & 0xFF) << 8) | (flat[crcOff + 3] & 0xFF);
@@ -145,9 +145,13 @@ public class CB {
         return p;
     }
 
-    /** Control frame levels for the handshake: 1=HELLO, 2=READY, 3=DONE. */
+    /** Control frame levels: 1=HELLO, 2=READY, 3=DONE, 4=ACK. */
     public static int[] controlLevels(int type) {
         return frameLevels(0xFFFF, 0xFFFF, new byte[]{(byte) type}, 0, 1);
+    }
+
+    public static int[] controlLevels(byte[] payload) {
+        return frameLevels(0xFFFF, 0xFFFF, payload, 0, payload.length);
     }
 
     public static Bitmap render(int[] levels) {

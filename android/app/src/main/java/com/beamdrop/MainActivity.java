@@ -6,7 +6,6 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
-import android.graphics.ImageFormat;
 import android.hardware.Camera;
 import android.net.Uri;
 import android.os.Bundle;
@@ -35,7 +34,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.CRC32;
 
 public class MainActivity extends Activity implements SurfaceHolder.Callback, Camera.PreviewCallback {
@@ -56,6 +57,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     private TextView sendFrameLabel;
     private Bitmap helloBitmap;
     private boolean sendLocked = false;
+    private int sessionID = 0;
+    private Set<Integer> missingFrames = new HashSet<>();
 
     // Receive state
     private Camera camera;
@@ -73,6 +76,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     private boolean cameraRunning = false;
     private ImageView readyImage;
     private boolean readyFlashed = false;
+    private Runnable ackRunnable;
+    // Sender camera (reads ACK/DONE back while sending)
+    private Camera sendCamera;
+    private SurfaceView sendSurfaceView;
+    private SurfaceHolder sendHolder;
+    private HandlerThread sendDecodeThread;
+    private Handler sendDecodeHandler;
+    private boolean sendCameraRunning = false;
 
     private LinearLayout root;
     private LinearLayout sendPanel;
@@ -145,6 +156,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         lp.topMargin = 16;
         p.addView(cbImage, lp);
 
+        sendSurfaceView = new SurfaceView(this);
+        sendSurfaceView.setLayoutParams(new LinearLayout.LayoutParams(300, 300));
+        sendHolder = sendSurfaceView.getHolder();
+        p.addView(sendSurfaceView);
+
         sendFrameLabel = new TextView(this);
         sendFrameLabel.setTextSize(11);
         sendFrameLabel.setTextColor(Color.parseColor("#9C9487"));
@@ -167,9 +183,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         LinearLayout p = new LinearLayout(this);
         p.setOrientation(LinearLayout.VERTICAL);
 
-        surfaceView = new SurfaceView(this);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(640, 640);
-        p.addView(surfaceView, slp);
+        SurfaceView sv = new SurfaceView(this);
+        sv.setLayoutParams(new LinearLayout.LayoutParams(300, 300));
+        p.addView(sv);
+        surfaceView = sv;
         holder = surfaceView.getHolder();
         holder.addCallback(this);
 
@@ -195,7 +212,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
 
         Button reset = new Button(this);
         reset.setText("Reset");
-        reset.setOnClickListener(v -> { assembler.reset(); readyFlashed = false; readyImage.setVisibility(View.GONE); refreshRecv(); });
+        reset.setOnClickListener(v -> { assembler.reset(); readyFlashed = false; stopAckLoop(); readyImage.setVisibility(View.GONE); refreshRecv(); });
         p.addView(reset);
 
         return p;
@@ -268,8 +285,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
                 } catch (Exception ignored) {}
 
                 CRC32 crcObj = new CRC32(); crcObj.update(raw);
-                String header = name + "|" + raw.length + "|" + (wasZ ? "1" : "0") + "|" + Long.toHexString(crcObj.getValue());
-                byte[] hdrBytes = header.getBytes("UTF-8");
+                String hdr = name + "|" + raw.length + "|" + (wasZ ? "1" : "0") + "|" + Long.toHexString(crcObj.getValue()) + "|" + (System.currentTimeMillis() & 0xFFFF);
+                sessionID = (int) (System.currentTimeMillis() & 0xFFFF);
+                byte[] hdrBytes = hdr.getBytes("UTF-8");
                 ByteArrayOutputStream streamBaos = new ByteArrayOutputStream();
                 streamBaos.write((hdrBytes.length >> 8) & 0xFF);
                 streamBaos.write(hdrBytes.length & 0xFF);
@@ -287,7 +305,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
                     int[] levels = CB.frameLevels(i, total, stream, s, len);
                     sendBitmaps.add(CB.render(levels));
                 }
-                if (helloBitmap == null) helloBitmap = CB.render(CB.controlLevels(1));
+                helloBitmap = CB.render(CB.controlLevels(helloPayload(sessionID)));
                 sendInfo.setText(name + " (" + raw.length + " bytes" + (wasZ ? ", compressed" : "") + ") — " + total + " frames");
                 sendLocked = false;
                 startSending();
@@ -297,19 +315,48 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         }
     }
 
+    private byte[] helloPayload(int sess) {
+        return new byte[]{1, (byte) (sess >> 8), (byte) sess};
+    }
+
+
     private void startSending() {
         if (sendBitmaps.isEmpty()) return;
         sending = true;
         sendIdx = 0;
         cbImage.setImageBitmap(helloBitmap);
         sendFrameLabel.setText("ATTENTION pattern shown — point the receiver camera at it.");
+        missingFrames.clear();
+        for (int i = 0; i < sendBitmaps.size(); i++) missingFrames.add(i);
+        startSendCamera();
         sendRunnable = new Runnable() {
             @Override
             public void run() {
                 if (!sending || !sendLocked) return;
+                if (sendIdx > sendBitmaps.size()) {
+                    // First pass done. Re-send only the missing frames (selective repeat).
+                    if (missingFrames.isEmpty()) {
+                        cbImage.setImageBitmap(CB.render(CB.controlLevels(3)));
+                        sendFrameLabel.setText("Receiver has every frame. Transfer complete.");
+                        return;
+                    }
+                    int next = -1;
+                    for (int m : missingFrames) { next = m; break; }
+                    if (next < 0) return;
+                    cbImage.setImageBitmap(sendBitmaps.get(next));
+                    sendFrameLabel.setText("Re-sending missing frame " + (next + 1) + " / " + sendBitmaps.size() + ". Hold still.");
+                    sendHandler.postDelayed(this, 40);
+                    return;
+                }
+                if (sendIdx >= sendBitmaps.size()) {
+                    cbImage.setImageBitmap(CB.render(CB.controlLevels(3)));
+                    sendFrameLabel.setText("Waiting for the receiver list of missing frames — hold still.");
+                    sendHandler.postDelayed(this, 350);
+                    return;
+                }
                 cbImage.setImageBitmap(sendBitmaps.get(sendIdx));
                 sendFrameLabel.setText("Locked — sending frame " + (sendIdx + 1) + " / " + sendBitmaps.size() + ". Hold still, do not move.");
-                sendIdx = (sendIdx + 1) % sendBitmaps.size();
+                sendIdx++;
                 sendHandler.postDelayed(this, 40); // 25 fps
             }
         };
@@ -322,14 +369,108 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     private void onReadySeen() {
         if (sendLocked || sendBitmaps.isEmpty()) return;
         sendLocked = true;
+        startSendCamera();
         if (sendRunnable != null) sendHandler.removeCallbacks(sendRunnable);
         sendHandler.post(sendRunnable);
+    }
+
+    private void onAckSeen(byte[] chunk) {
+        if (chunk == null || chunk.length < 7 || (chunk[0] & 0xFF) != 4) return;
+        int sess = ((chunk[1] & 0xFF) << 8) | (chunk[2] & 0xFF);
+        if (sessionID != 0 && sess != sessionID) return;
+        int total = ((chunk[3] & 0xFF) << 8) | (chunk[4] & 0xFF);
+        if (total != sendBitmaps.size()) return;
+        int idx = chunk[5] & 0xFF;
+        int cnt = chunk[6] & 0xFF;
+        if (cnt <= 0 || idx < 0 || idx >= cnt) return;
+        ackChunks.put(idx, java.util.Arrays.copyOfRange(chunk, 7, chunk.length));
+        ackChunkCount = cnt;
+        if (ackChunks.size() < cnt) return;
+        int bitmapLen = (total + 7) / 8;
+        byte[] bits = new byte[bitmapLen];
+        for (int c = 0; c < cnt; c++) {
+            byte[] s = ackChunks.get(c);
+            if (s == null) return;
+            System.arraycopy(s, 0, bits, c * (CB.PAYLOAD_MAX - 7), Math.min(s.length, bitmapLen - c * (CB.PAYLOAD_MAX - 7)));
+        }
+        Set<Integer> m = new HashSet<>();
+        for (int i = 0; i < total; i++) {
+            int bi = i / 8;
+            if (bi < bits.length && ((bits[bi] >> (7 - (i % 8))) & 1) == 1) m.add(i);
+        }
+        missingFrames = m;
+        sendFrameLabel.setText("Receiver still needs " + m.size() + " frames. Re-sending only those — hold still.");
+    }
+
+    private final Map<Integer, byte[]> ackChunks = new HashMap<>();
+    private int ackChunkCount = 0;
+
+    private void onDoneSeen() {
+        sending = false;
+        if (sendRunnable != null) sendHandler.removeCallbacks(sendRunnable);
+        cbImage.setImageBitmap(CB.render(CB.controlLevels(3)));
+        sendFrameLabel.setText("Receiver confirmed: complete.");
     }
 
     private void stopSending() {
         sending = false;
         sendLocked = false;
+        stopSendCamera();
         if (sendRunnable != null) sendHandler.removeCallbacks(sendRunnable);
+    }
+
+    // ---------- Sender camera (reads ACK/DONE/READY back) ----------
+
+    private void startSendCamera() {
+        if (sendCameraRunning) return;
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return;
+        if (sendHolder == null || sendHolder.getSurface() == null || !sendHolder.getSurface().isValid()) return;
+        try {
+            sendCamera = Camera.open();
+            Camera.Parameters params = sendCamera.getParameters();
+            Camera.Size size = pickPreviewSize(params);
+            params.setPreviewSize(size.width, size.height);
+            params.setPreviewFormat(android.graphics.ImageFormat.NV21);
+            sendCamera.setParameters(params);
+            sendCamera.setDisplayOrientation(90);
+            sendCamera.setPreviewDisplay(sendHolder);
+            sendCamera.setPreviewCallback((data, cam) -> {
+                if (!sendCameraRunning || sendDecodeHandler == null) return;
+                Camera.Size sz = cam.getParameters().getPreviewSize();
+                final byte[] fr = data; final int w = sz.width, h = sz.height;
+                sendDecodeHandler.post(() -> decodeSendFrame(fr, w, h));
+            });
+            sendCamera.startPreview();
+            sendDecodeThread = new HandlerThread("send-decode");
+            sendDecodeThread.start();
+            sendDecodeHandler = new Handler(sendDecodeThread.getLooper());
+        } catch (Exception e) {
+            Toast.makeText(this, "Send camera error: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void stopSendCamera() {
+        if (!sendCameraRunning) return;
+        sendCameraRunning = false;
+        try {
+            sendCamera.setPreviewCallback(null);
+            sendCamera.stopPreview();
+            sendCamera.release();
+        } catch (Exception ignored) {}
+        sendCamera = null;
+        if (sendDecodeThread != null) { sendDecodeThread.quitSafely(); sendDecodeThread = null; sendDecodeHandler = null; }
+    }
+
+    private void decodeSendFrame(byte[] data, int w, int h) {
+        try {
+            CB.Parsed p = CB.decodeNV21(data, w, h);
+            if (p == null) return;
+            runOnUiThread(() -> {
+                if (p.control == 2) onReadySeen();
+                else if (p.control == 4) onAckSeen(p.chunk);
+                else if (p.control == 3) onDoneSeen();
+            });
+        } catch (Exception ignored) {}
     }
 
     // ---------- Receive / Camera ----------
@@ -343,7 +484,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
             Camera.Parameters params = camera.getParameters();
             Camera.Size size = pickPreviewSize(params);
             params.setPreviewSize(size.width, size.height);
-            params.setPreviewFormat(ImageFormat.NV21);
+            params.setPreviewFormat(android.graphics.ImageFormat.NV21);
             camera.setParameters(params);
             camera.setDisplayOrientation(90);
             camera.setPreviewDisplay(holder);
@@ -400,19 +541,35 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
             if (p != null) {
                 runOnUiThread(() -> {
                     if (p.control == 1) {
-                        // Sender is showing ATTENTION. Answer with READY so it starts.
+                        // Sender is showing ATTENTION. Learn the session id, answer READY.
+                        if (p.chunk != null && p.chunk.length >= 3) {
+                            assembler.sessionID = ((p.chunk[1] & 0xFF) << 8) | (p.chunk[2] & 0xFF);
+                        }
                         if (!readyFlashed) {
                             readyFlashed = true;
                             readyImage.setImageBitmap(CB.render(CB.controlLevels(2)));
                             readyImage.setVisibility(View.VISIBLE);
                             recvStatus.setText("Locked on — hold still, do not move.");
+                            startAckLoop();
                         }
                         onReadySeen();
                     } else if (p.control == 3) {
+                        stopAckLoop();
                         readyImage.setVisibility(View.GONE);
                         readyFlashed = false;
                     } else if (p.control == 0) {
                         assembler.ingest(p);
+                        if (assembler.totalFrames > 0 && !readyFlashed) {
+                            readyFlashed = true;
+                            readyImage.setImageBitmap(CB.render(CB.controlLevels(2)));
+                            readyImage.setVisibility(View.VISIBLE);
+                            startAckLoop();
+                        }
+                        if (assembler.done) {
+                            stopAckLoop();
+                            readyImage.setImageBitmap(CB.render(CB.controlLevels(3)));
+                            readyImage.setVisibility(View.VISIBLE);
+                        }
                     }
                     refreshRecv();
                 });
@@ -445,6 +602,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         byte[] savedData;
         boolean saveHandled = false;
         long lastNewFrameAt = 0;
+        int sessionID = 0;
 
         void reset() {
             name = null; origSize = 0; wasZ = false; crc = 0; hasMeta = false;
@@ -499,6 +657,51 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
             savedData = raw;
             done = true;
         }
+    }
+
+    private void startAckLoop() {
+        stopAckLoop();
+        final boolean[] flip = {false};
+        ackRunnable = () -> {
+            if (!cameraRunning && !readyFlashed) return;
+            java.util.List<byte[]> payloads = ackPayloads();
+            if (payloads.isEmpty()) return;
+            byte[] p = payloads.get(flip[0] ? (payloads.size() > 1 ? 1 : 0) : 0);
+            readyImage.setImageBitmap(CB.render(CB.controlLevels(p)));
+            readyImage.setVisibility(View.VISIBLE);
+            flip[0] = !flip[0];
+            sendHandler.postDelayed(ackRunnable, 350);
+        };
+        sendHandler.post(ackRunnable);
+    }
+
+    private void stopAckLoop() {
+        if (ackRunnable != null) { sendHandler.removeCallbacks(ackRunnable); ackRunnable = null; }
+    }
+
+    private java.util.List<byte[]> ackPayloads() {
+        java.util.List<byte[]> out = new ArrayList<>();
+        if (assembler.totalFrames <= 0) return out;
+        int total = assembler.totalFrames;
+        int bitmapLen = (total + 7) / 8;
+        byte[] bits = new byte[bitmapLen];
+        for (int i = 0; i < total; i++) {
+            if (!assembler.chunks.containsKey(i)) bits[i / 8] |= (byte) (1 << (7 - (i % 8)));
+        }
+        int slice = CB.PAYLOAD_MAX - 7;
+        int count = (bitmapLen + slice - 1) / slice;
+        for (int c = 0; c < count; c++) {
+            int start = c * slice;
+            int len = Math.min(slice, bitmapLen - start);
+            byte[] p = new byte[7 + len];
+            p[0] = 4;
+            p[1] = (byte) (assembler.sessionID >> 8); p[2] = (byte) assembler.sessionID;
+            p[3] = (byte) (total >> 8); p[4] = (byte) total;
+            p[5] = (byte) c; p[6] = (byte) count;
+            System.arraycopy(bits, start, p, 7, len);
+            out.add(p);
+        }
+        return out;
     }
 
     private void refreshRecv() {

@@ -100,9 +100,14 @@ enum CB {
         packLevels(frame: frameBytes(seq: seq, total: total, chunk: chunk))
     }
 
-    /// Control frame levels for the handshake: 1=HELLO, 2=READY, 3=DONE.
+    /// Control frame levels. Payload byte 0 is the type:
+    /// 1=HELLO, 2=READY, 3=DONE, 4=ACK (missing-frame list).
     static func controlFrame(_ type: Int) -> [Int] {
         packLevels(frame: frameBytes(seq: 0xFFFF, total: 0xFFFF, chunk: Data([UInt8(type)])))
+    }
+
+    static func controlFrame(payload: Data) -> [Int] {
+        packLevels(frame: frameBytes(seq: 0xFFFF, total: 0xFFFF, chunk: payload))
     }
 
     static func parseFrameLevels(_ cells: [Int]) -> (seq: Int, total: Int, chunk: Data)? {
@@ -112,9 +117,9 @@ enum CB {
         let total = Int(flat[4]) << 8 | Int(flat[5])
         let len = Int(flat[6]) << 8 | Int(flat[7])
         guard len <= payloadMax, total > 0 else { return nil }
-        // Control frame: seq and total are both 0xFFFF, len 1, payload is the type.
-        // Types: 1 = HELLO (sender ready), 2 = READY (receiver locked), 3 = DONE (receiver complete).
-        let isControl = (seq == 0xFFFF && total == 0xFFFF && len == 1)
+        // Control frame: seq and total are both 0xFFFF, payload byte 0 is the type.
+        // Types: 1 = HELLO, 2 = READY, 3 = DONE, 4 = ACK (list of missing frames).
+        let isControl = (seq == 0xFFFF && total == 0xFFFF && len >= 1)
         guard isControl || seq < total else { return nil }
         let crcOff = 8 + len
         guard crcOff + 4 <= flat.count else { return nil }
