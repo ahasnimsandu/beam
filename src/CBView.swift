@@ -105,13 +105,23 @@ final class CBSendPanel: NSView {
 
         let dropHint = makeLabel("or drag a file here", size: 11, color: BeamTheme.inkFaint)
 
-        let stack = NSStackView(views: [icon, status, sub, pickBtn, dropHint])
+        let stack = NSStackView(views: [icon, status, sub, dropHint])
         stack.orientation = .vertical; stack.alignment = .centerX; stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
         dragCard.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.centerXAnchor.constraint(equalTo: dragCard.centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: dragCard.centerYAnchor),
+        ])
+
+        // The button is a direct child of the card, below the labels, with a fixed size.
+        pickBtn.translatesAutoresizingMaskIntoConstraints = false
+        pickBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 190).isActive = true
+        pickBtn.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
+        dragCard.addSubview(pickBtn)
+        NSLayoutConstraint.activate([
+            pickBtn.centerXAnchor.constraint(equalTo: dragCard.centerXAnchor),
+            pickBtn.topAnchor.constraint(equalTo: sub.bottomAnchor, constant: 12),
         ])
 
         // Big pattern — fills the area so a camera can read it from far away.
@@ -160,6 +170,28 @@ final class CBSendPanel: NSView {
               let url = providers.first else { return false }
         load(fileURL: url)
         return true
+    }
+
+        // Any click on the card (except on the button itself) goes to this panel,
+    // so labels in the card can never eat the click.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        guard let hit, !dragCard.isHidden, hit !== pickBtn else { return hit }
+        var v: NSView? = hit
+        while let cur = v {
+            if cur === dragCard { return self }
+            v = cur.superview
+        }
+        return hit
+    }
+
+    // Clicking anywhere on the card also opens the file picker.
+    override func mouseDown(with event: NSEvent) {
+        if dragCard.isHidden == false {
+            choose()
+        } else {
+            super.mouseDown(with: event)
+        }
     }
 
     private func showPicker() {
