@@ -388,8 +388,13 @@ final class CBReceivePanel: NSView {
             savedLabel.isHidden = false; revealBtn.isHidden = false
         } else if let e = assembler.errorText {
             statusLabel.stringValue = e
-        } else if assembler.meta != nil {
-            statusLabel.stringValue = "Receiving… keep the pattern in frame."
+        } else if assembler.totalFrames > 0 {
+            let gap = Date().timeIntervalSince(assembler.lastNewFrameAt)
+            if gap > 2.5 {
+                statusLabel.stringValue = "Paused — you moved away. Point the camera at the pattern again. Nothing is lost; it will continue."
+            } else {
+                statusLabel.stringValue = "Receiving… keep the pattern in frame."
+            }
         } else {
             statusLabel.stringValue = "Waiting for a ColorBurst pattern…"
         }
@@ -455,17 +460,24 @@ final class CBAssembler {
     private(set) var done = false
     private(set) var savedURL: URL?
     var errorText: String?
+    /// Time of the last *new* frame. The UI uses this to show Paused vs Receiving.
+    private(set) var lastNewFrameAt = Date.distantPast
+    private(set) var lastFrameAt = Date.distantPast
 
     private var chunks: [Int: Data] = [:]
 
     func reset() {
         meta = nil; totalFrames = 0; receivedCount = 0; done = false; savedURL = nil; errorText = nil; chunks = [:]
+        lastNewFrameAt = .distantPast; lastFrameAt = .distantPast
     }
 
     func ingest(_ p: (seq: Int, total: Int, chunk: Data)) {
         guard !done else { return }
+        lastFrameAt = Date()
         if totalFrames == 0 { totalFrames = p.total }
-        if chunks[p.seq] == nil { chunks[p.seq] = p.chunk; receivedCount = chunks.count }
+        if chunks[p.seq] == nil {
+            chunks[p.seq] = p.chunk; receivedCount = chunks.count; lastNewFrameAt = Date()
+        }
         tryFinish()
     }
 

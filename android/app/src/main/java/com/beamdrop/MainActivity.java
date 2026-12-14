@@ -444,10 +444,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         String error;
         byte[] savedData;
         boolean saveHandled = false;
+        long lastNewFrameAt = 0;
 
         void reset() {
             name = null; origSize = 0; wasZ = false; crc = 0; hasMeta = false;
-            totalFrames = 0; chunks.clear(); done = false; error = null; savedData = null; saveHandled = false;
+            totalFrames = 0; chunks.clear(); done = false; error = null; savedData = null; saveHandled = false; lastNewFrameAt = 0;
         }
 
         void ingest(CB.Parsed p) {
@@ -456,6 +457,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
             if (p.seq < 0 || p.seq >= totalFrames) return;
             if (!chunks.containsKey(p.seq)) {
                 chunks.put(p.seq, p.chunk);
+                lastNewFrameAt = System.currentTimeMillis();
             }
             tryFinish();
         }
@@ -520,8 +522,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
             }
         } else if (assembler.error != null) {
             recvStatus.setText(assembler.error);
-        } else         if (assembler.totalFrames > 0) {
-            recvStatus.setText("Receiving… keep the pattern in frame. Hold still, do not move.");
+        } else if (assembler.totalFrames > 0) {
+            if (System.currentTimeMillis() - assembler.lastNewFrameAt > 2500) {
+                recvStatus.setText("Paused — you moved away. Point the camera at the pattern again. Nothing is lost; it will continue.");
+            } else {
+                recvStatus.setText("Receiving… keep the pattern in frame. Hold still, do not move.");
+            }
         } else {
             recvStatus.setText("Waiting for a ColorBurst pattern…");
         }
