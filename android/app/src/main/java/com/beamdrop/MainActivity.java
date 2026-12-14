@@ -54,6 +54,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     private ImageView cbImage;
     private TextView sendInfo;
     private TextView sendFrameLabel;
+    private Bitmap helloBitmap;
+    private boolean sendLocked = false;
 
     // Receive state
     private Camera camera;
@@ -69,6 +71,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
     private TextView recvProgressLabel;
     private ProgressBar recvProgress;
     private boolean cameraRunning = false;
+    private ImageView readyImage;
+    private boolean readyFlashed = false;
 
     private LinearLayout root;
     private LinearLayout sendPanel;
@@ -176,6 +180,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         recvProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         recvProgressLabel = new TextView(this);
 
+        readyImage = new ImageView(this);
+        readyImage.setBackgroundColor(Color.BLACK);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(180, 180);
+        readyImage.setVisibility(View.GONE);
+        p.addView(readyImage, rlp);
+
         p.addView(labelRow("File", recvFile));
         p.addView(labelRow("Size", recvSize));
         p.addView(labelRow("Chunks", recvChunks));
@@ -185,7 +195,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
 
         Button reset = new Button(this);
         reset.setText("Reset");
-        reset.setOnClickListener(v -> { assembler.reset(); refreshRecv(); });
+        reset.setOnClickListener(v -> { assembler.reset(); readyFlashed = false; readyImage.setVisibility(View.GONE); refreshRecv(); });
         p.addView(reset);
 
         return p;
@@ -277,7 +287,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
                     int[] levels = CB.frameLevels(i, total, stream, s, len);
                     sendBitmaps.add(CB.render(levels));
                 }
+                if (helloBitmap == null) helloBitmap = CB.render(CB.controlLevels(1));
                 sendInfo.setText(name + " (" + raw.length + " bytes" + (wasZ ? ", compressed" : "") + ") — " + total + " frames");
+                sendLocked = false;
                 startSending();
             } catch (Exception e) {
                 Toast.makeText(this, "Send failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
@@ -289,21 +301,34 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         if (sendBitmaps.isEmpty()) return;
         sending = true;
         sendIdx = 0;
+        cbImage.setImageBitmap(helloBitmap);
+        sendFrameLabel.setText("ATTENTION pattern shown — point the receiver camera at it.");
         sendRunnable = new Runnable() {
             @Override
             public void run() {
-                if (!sending) return;
+                if (!sending || !sendLocked) return;
                 cbImage.setImageBitmap(sendBitmaps.get(sendIdx));
-                sendFrameLabel.setText("Frame " + (sendIdx + 1) + " / " + sendBitmaps.size());
+                sendFrameLabel.setText("Locked — sending frame " + (sendIdx + 1) + " / " + sendBitmaps.size() + ". Hold still, do not move.");
                 sendIdx = (sendIdx + 1) % sendBitmaps.size();
                 sendHandler.postDelayed(this, 40); // 25 fps
             }
         };
         sendHandler.post(sendRunnable);
+        // Fallback: start after a short ATTENTION pause if no READY flash arrives.
+        sendHandler.postDelayed(() -> onReadySeen(), 4000);
+    }
+
+    /** Called when this device, acting as receiver, sees a READY flash from the other side. */
+    private void onReadySeen() {
+        if (sendLocked || sendBitmaps.isEmpty()) return;
+        sendLocked = true;
+        if (sendRunnable != null) sendHandler.removeCallbacks(sendRunnable);
+        sendHandler.post(sendRunnable);
     }
 
     private void stopSending() {
         sending = false;
+        sendLocked = false;
         if (sendRunnable != null) sendHandler.removeCallbacks(sendRunnable);
     }
 
@@ -373,7 +398,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
         try {
             CB.Parsed p = CB.decodeNV21(data, w, h);
             if (p != null) {
-                runOnUiThread(() -> assembler.ingest(p));
+                runOnUiThread(() -> {
+                    if (p.control == 1) {
+                        // Sender is showing ATTENTION. Answer with READY so it starts.
+                        if (!readyFlashed) {
+                            readyFlashed = true;
+                            readyImage.setImageBitmap(CB.render(CB.controlLevels(2)));
+                            readyImage.setVisibility(View.VISIBLE);
+                            recvStatus.setText("Locked on — hold still, do not move.");
+                        }
+                        onReadySeen();
+                    } else if (p.control == 3) {
+                        readyImage.setVisibility(View.GONE);
+                        readyFlashed = false;
+                    } else if (p.control == 0) {
+                        assembler.ingest(p);
+                    }
+                    refreshRecv();
+                });
             }
         } catch (Exception ignored) {
         }
@@ -478,8 +520,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ca
             }
         } else if (assembler.error != null) {
             recvStatus.setText(assembler.error);
-        } else if (assembler.totalFrames > 0) {
-            recvStatus.setText("Receiving… keep the pattern in frame.");
+        } else         if (assembler.totalFrames > 0) {
+            recvStatus.setText("Receiving… keep the pattern in frame. Hold still, do not move.");
         } else {
             recvStatus.setText("Waiting for a ColorBurst pattern…");
         }

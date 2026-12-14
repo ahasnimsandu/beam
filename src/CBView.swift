@@ -34,6 +34,12 @@ final class CBTransfer: NSObject {
     }
 }
 
+/// Handshake link: the receiver sets this when it reads a READY control frame.
+final class CBLink {
+    static let shared = CBLink()
+    var onReady: (() -> Void)?
+}
+
 // MARK: - Send panel
 
 final class CBSendPanel: NSView {
@@ -48,9 +54,14 @@ final class CBSendPanel: NSView {
     private var rightStack: NSStackView!
     private var idx = 0
     private var timer: Timer?
-    private var patternSizeObs: [NSKeyValueObservation] = []
+    private var phase: Phase = .waiting
+    private var phaseTime = Date()
+    private var helloTimer: Timer?
+    private var controlStartedAt = Date()
 
-    override init(frame: NSRect) { super.init(frame: frame); build() }
+    enum Phase { case waiting, locked, sending }
+
+    override init(frame: NSRect) { super.init(frame: frame); build(); CBLink.shared.onReady = { [weak self] in self?.onReadySeen() } }
     required init?(coder: NSCoder) { fatalError() }
 
     private func build() {
@@ -157,32 +168,64 @@ final class CBSendPanel: NSView {
         }
     }
 
-    private func start() {
-        dragCard.isHidden = true
-        patternView.isHidden = false
-        rightStack.isHidden = false
-        idx = 0
-        render()
+    // Phase 1: show the HELLO attention pattern until the receiver answers READY.
+    private func startHelloLoop() {
+        timer?.invalidate(); timer = nil
+        patternView.show(levels: CB.controlFrame(1))
+        helloTimer?.invalidate()
+        frameLabel.stringValue = "Shown: ATTENTION pattern — now point the receiver camera here."
+        // Fallback: if the receiver cannot flash READY back (different camera angles),
+        // start the file after a short pause so the transfer still begins.
+        helloTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: false) { [weak self] _ in
+            self?.onReadySeen()
+        }
+    }
+
+    // Phase 2: the receiver saw us and flashed READY. Start the file now.
+    private func onReadySeen() {
+        guard phase == .waiting else { return }
+        phase = .locked
+        phaseTime = Date()
+        helloTimer?.invalidate(); helloTimer = nil
+        controlStartedAt = Date()
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 25.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.idx = (self.idx + 1) % max(1, CBTransfer.shared.frames.count)
             self.render()
         }
+        render()
+        frameLabel.stringValue = "Locked! Sending — hold still, do not move."
+    }
+
+    private func start() {
+        dragCard.isHidden = true
+        patternView.isHidden = false
+        rightStack.isHidden = false
+        idx = 0
+        phase = .waiting
+        phaseTime = Date()
+        startHelloLoop()
         let n = CBTransfer.shared.frameCount
         let bytes = max(0, n * CB.payloadMax)
-        info.stringValue = "\(CBTransfer.shared.capturedName)\n\(n) frames × \(CB.payloadMax) bytes · 25 fps\n≈ \(bytes / 1024) KB on screen"
+        info.stringValue = "\(CBTransfer.shared.capturedName)\n\(n) frames × \(CB.payloadMax) bytes\n≈ \(bytes / 1024) KB on screen"
+        frameLabel.stringValue = "Waiting for the receiver to lock on…"
     }
 
     private func render() {
         let q = CBTransfer.shared.frames
         guard !q.isEmpty else { return }
         patternView.show(levels: q[idx])
-        frameLabel.stringValue = "Frame \(idx + 1) of \(q.count)"
+        if phase == .locked {
+            frameLabel.stringValue = "Sending frame \(idx + 1) of \(q.count) — hold still, do not move."
+        }
     }
 
     @objc private func stop() {
         timer?.invalidate(); timer = nil
+        helloTimer?.invalidate(); helloTimer = nil
+        phase = .waiting
+        CBLink.shared.onReady = nil
         showPicker()
     }
 }
@@ -195,6 +238,12 @@ final class CBReceivePanel: NSView {
     private var cameraView: NSView!
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var running = false
+    private var lockTimer: Timer?
+    private var lockedAt = Date()
+    private var phase: RPhase = .idle
+    private let readyView = CBPatternView()
+
+    enum RPhase { case idle, scanning, flashingReady }
 
     private let nameLabel = makeLabel("—", size: 12, color: BeamTheme.inkSoft)
     private let sizeLabel = makeLabel("—", size: 11, color: BeamTheme.inkSoft, mono: true)
@@ -250,7 +299,12 @@ final class CBReceivePanel: NSView {
         right.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.maximumNumberOfLines = 2
 
-        let main = NSStackView(views: [cameraView, right])
+        readyView.translatesAutoresizingMaskIntoConstraints = false
+        readyView.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        readyView.heightAnchor.constraint(equalToConstant: 120).isActive = true
+        readyView.isHidden = true
+
+        let main = NSStackView(views: [cameraView, readyView, right])
         main.orientation = .horizontal; main.alignment = .top; main.spacing = 24
         main.translatesAutoresizingMaskIntoConstraints = false
         addSubview(main)
@@ -273,6 +327,18 @@ final class CBReceivePanel: NSView {
     private func start() {
         assembler.reset()
         scanner.onCode = { (_: String) in }
+        phase = .scanning
+        lockedAt = Date()
+        lockTimer?.invalidate()
+        lockTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.phase == .scanning, !self.assembler.done,
+               self.assembler.totalFrames > 0, self.assembler.receivedCount >= self.assembler.totalFrames {
+                self.phase = .flashingReady
+                self.lockTimer?.invalidate()
+                self.showPattern(2)
+            }
+        }
         if previewLayer == nil {
             let pl = AVCaptureVideoPreviewLayer(session: scanner.session)
             pl.videoGravity = AVLayerVideoGravity.resizeAspectFill
@@ -288,9 +354,18 @@ final class CBReceivePanel: NSView {
     private func stop() {
         scanner.stop()
         running = false
+        lockTimer?.invalidate(); lockTimer = nil
+        phase = .idle
+        hidePattern()
         startBtn.title = "Start Camera"
         detachPixelOutput()
     }
+
+    private func showPattern(_ type: Int) {
+        readyView.show(levels: CB.controlFrame(type))
+        readyView.isHidden = false
+    }
+    private func hidePattern() { readyView.isHidden = true }
 
     @objc private func reset() { assembler.reset(); refresh() }
 
@@ -338,6 +413,7 @@ final class CBReceivePanel: NSView {
 
 extension CBReceivePanel: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard running else { return }
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
@@ -347,7 +423,24 @@ extension CBReceivePanel: AVCaptureVideoDataOutputSampleBufferDelegate {
         let stride = rowBytes
         let ptr = UnsafeRawBufferPointer(start: base, count: stride * h)
         if let parsed = CBDecoder.decodeBGRA(data: ptr, w: w, h: h, stride: stride) {
-            DispatchQueue.main.async { [weak self] in self?.assembler.ingest(parsed) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if parsed.seq == 0xFFFF, parsed.total == 0xFFFF, parsed.chunk.count == 1 {
+                    let t = parsed.chunk[parsed.chunk.startIndex]
+                    if t == 1, self.phase == .scanning {
+                        CBLink.shared.onReady?()
+                        if self.assembler.receivedCount == 0 {
+                            self.phase = .flashingReady
+                            self.lockTimer?.invalidate()
+                            self.showPattern(2)
+                        }
+                    } else if t == 3 {
+                        self.hidePattern()
+                    }
+                } else {
+                    self.assembler.ingest(parsed)
+                }
+            }
         }
     }
 }

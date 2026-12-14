@@ -100,13 +100,22 @@ enum CB {
         packLevels(frame: frameBytes(seq: seq, total: total, chunk: chunk))
     }
 
+    /// Control frame levels for the handshake: 1=HELLO, 2=READY, 3=DONE.
+    static func controlFrame(_ type: Int) -> [Int] {
+        packLevels(frame: frameBytes(seq: 0xFFFF, total: 0xFFFF, chunk: Data([UInt8(type)])))
+    }
+
     static func parseFrameLevels(_ cells: [Int]) -> (seq: Int, total: Int, chunk: Data)? {
         guard cells.count >= 30, let flat = unpackLevels(cells) else { return nil }
         guard flat.count >= 12, flat[0] == magic[0], flat[1] == magic[1] else { return nil }
         let seq = Int(flat[2]) << 8 | Int(flat[3])
         let total = Int(flat[4]) << 8 | Int(flat[5])
         let len = Int(flat[6]) << 8 | Int(flat[7])
-        guard len <= payloadMax, total > 0, seq < total else { return nil }
+        guard len <= payloadMax, total > 0 else { return nil }
+        // Control frame: seq and total are both 0xFFFF, len 1, payload is the type.
+        // Types: 1 = HELLO (sender ready), 2 = READY (receiver locked), 3 = DONE (receiver complete).
+        let isControl = (seq == 0xFFFF && total == 0xFFFF && len == 1)
+        guard isControl || seq < total else { return nil }
         let crcOff = 8 + len
         guard crcOff + 4 <= flat.count else { return nil }
         let want = UInt32(flat[crcOff]) << 24 | UInt32(flat[crcOff + 1]) << 16 | UInt32(flat[crcOff + 2]) << 8 | UInt32(flat[crcOff + 3])
